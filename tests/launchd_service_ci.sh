@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+#
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Installs bunnylol as a launchd system daemon on the host and exercises the
+# service lifecycle. Requires macOS with passwordless sudo (GitHub macOS runners).
+
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+plist_path="/Library/LaunchDaemons/bunnylol.plist"
+log_path="/var/log/bunnylol.log"
+
+log() {
+  echo "::group::$*"
+}
+
+end_log() {
+  echo "::endgroup::"
+}
+
+require_command() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "error: required command not found: $1" >&2
+    exit 1
+  fi
+}
+
+wait_for_health() {
+  for _ in $(seq 1 60); do
+    if curl --fail --silent --show-error http://127.0.0.1:8000/health 2>/dev/null | grep -qx ok; then
+      return
+    fi
+    sleep 1
+  done
+
+  echo "error: /health did not become ready" >&2
+  sudo cat "$log_path" >&2 || true
+  exit 1
+}
+
+cleanup() {
+  sudo bunnylol service uninstall >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "error: this test must run on macOS" >&2
+  exit 1
+fi
+
+require_command cargo
+require_command curl
+
+cd "$repo_root"
+
+log "Build release binary"
+cargo build --release --all-features
+end_log
+
+log "Install release binary into PATH"
+sudo install -m 0755 target/release/bunnylol /usr/local/bin/bunnylol
+bunnylol --version
+end_log
+
+log "Remove any stale service state"
+sudo bunnylol service uninstall >/dev/null 2>&1 || true
+end_log
+
+log "Install bunnylol launchd service"
+sudo bunnylol service install
+test -f "$plist_path"
+plutil -lint "$plist_path"
+sudo launchctl print system/bunnylol >/dev/null
+end_log
+
+log "Verify /health"
+wait_for_health
+end_log
+
+log "Verify command redirect"
+response_headers="$(mktemp)"
+curl --silent --show-error --output /dev/null --dump-header "$response_headers" \
+  "http://127.0.0.1:8000/?cmd=gh%20facebook/react"
+cat "$response_headers"
+grep -Eq "^HTTP/[0-9.]+ 30[23]" "$response_headers"
+grep -Eiq "^location: https://github.com/facebook/react" "$response_headers"
+end_log
+
+log "Check status and logs"
+sudo bunnylol service status
+sudo bunnylol service logs -n 20
+end_log
+
+log "Restart service"
+sudo bunnylol service restart
+wait_for_health
+end_log
+
+log "Stop and start service"
+sudo bunnylol service stop
+sleep 2
+if curl --fail --silent http://127.0.0.1:8000/health >/dev/null 2>&1; then
+  echo "error: service still responding after stop" >&2
+  exit 1
+fi
+sudo bunnylol service start
+wait_for_health
+end_log
+
+log "Uninstall service"
+sudo bunnylol service uninstall
+test ! -e "$plist_path"
+if sudo launchctl print system/bunnylol >/dev/null 2>&1; then
+  echo "error: service still loaded after uninstall" >&2
+  exit 1
+fi
+end_log
+
+echo "launchd service test completed successfully."

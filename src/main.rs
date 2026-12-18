@@ -176,7 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ..Default::default()
                     };
 
-                    install_systemd_service(service_config)
+                    install_service(service_config)
                 }
                 ServiceAction::Uninstall => uninstall_service(),
                 ServiceAction::Start => start_service(),
