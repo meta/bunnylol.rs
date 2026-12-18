@@ -47,7 +47,6 @@ wait_for_health() {
 cleanup() {
   sudo bunnylol service uninstall >/dev/null 2>&1 || true
 }
-trap cleanup EXIT
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "error: this test must run on macOS" >&2
@@ -56,6 +55,9 @@ fi
 
 require_command cargo
 require_command curl
+
+# Registered after the checks so rejecting a host never touches its services
+trap cleanup EXIT
 
 cd "$repo_root"
 
@@ -106,12 +108,24 @@ end_log
 
 log "Stop and start service"
 sudo bunnylol service stop
-sleep 2
+if sudo launchctl print system/bunnylol >/dev/null 2>&1; then
+  echo "error: job still loaded after stop" >&2
+  exit 1
+fi
+test -f "$plist_path"
 if curl --fail --silent http://127.0.0.1:8000/health >/dev/null 2>&1; then
   echo "error: service still responding after stop" >&2
   exit 1
 fi
+# A second stop is a no-op, not an error
+sudo bunnylol service stop
 sudo bunnylol service start
+wait_for_health
+end_log
+
+log "Restart a stopped service"
+sudo bunnylol service stop
+sudo bunnylol service restart
 wait_for_health
 end_log
 

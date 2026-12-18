@@ -267,6 +267,31 @@ fn launchd_service_target() -> String {
     format!("system/{}", SERVICE_LABEL)
 }
 
+/// Whether the daemon's job is loaded into launchd (running or not)
+#[cfg(target_os = "macos")]
+fn launchd_job_loaded() -> bool {
+    Command::new("launchctl")
+        .args(["print", &launchd_service_target()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Load the installed plist into launchd's system domain
+#[cfg(target_os = "macos")]
+fn launchd_load_job() -> Result<(), ServiceError> {
+    let plist = service_file_path();
+    if !std::path::Path::new(&plist).exists() {
+        return Err(ServiceError::ServiceManagerError(format!(
+            "service is not installed ({} not found)",
+            plist
+        )));
+    }
+
+    run_command(Command::new("launchctl").args(["bootstrap", "system", &plist]))
+}
+
 /// Run a command inheriting stdio, failing if it exits non-zero
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_command(cmd: &mut Command) -> Result<(), ServiceError> {
@@ -522,8 +547,8 @@ pub fn uninstall_service() -> Result<(), ServiceError> {
     Err(ServiceError::UnsupportedPlatform)
 }
 
-/// Start the bunnylol service (systemd on Linux, launchd on macOS)
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Start the bunnylol service (Linux systemd)
+#[cfg(target_os = "linux")]
 pub fn start_service() -> Result<(), ServiceError> {
     let (manager, label) = setup_manager()?;
 
@@ -535,19 +560,55 @@ pub fn start_service() -> Result<(), ServiceError> {
     Ok(())
 }
 
+/// Start the bunnylol service (macOS launchd)
+///
+/// `stop` unloads the job, so load it again if needed; loading starts it
+/// because of RunAtLoad.
+#[cfg(target_os = "macos")]
+pub fn start_service() -> Result<(), ServiceError> {
+    if launchd_job_loaded() {
+        run_command(Command::new("launchctl").args(["kickstart", &launchd_service_target()]))
+    } else {
+        launchd_load_job()
+    }
+    .map_err(|e| ServiceError::ServiceStartFailed(e.to_string()))?;
+
+    println!("✓ Service started");
+    Ok(())
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn start_service() -> Result<(), ServiceError> {
     Err(ServiceError::UnsupportedPlatform)
 }
 
-/// Stop the bunnylol service (systemd on Linux, launchd on macOS)
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Stop the bunnylol service (Linux systemd)
+#[cfg(target_os = "linux")]
 pub fn stop_service() -> Result<(), ServiceError> {
     let (manager, label) = setup_manager()?;
 
     manager
         .stop(ServiceStopCtx { label })
         .map_err(|e| ServiceError::ServiceManagerError(e.to_string()))?;
+
+    println!("✓ Service stopped");
+    Ok(())
+}
+
+/// Stop the bunnylol service (macOS launchd)
+///
+/// `launchctl stop` leaves the job loaded, so launchd can restart it if it
+/// exits with a failure (e.g. while crash-looping). Unloading with `bootout`
+/// keeps it stopped. The plist stays in place, so it still starts at boot,
+/// like `systemctl stop`.
+#[cfg(target_os = "macos")]
+pub fn stop_service() -> Result<(), ServiceError> {
+    if !launchd_job_loaded() {
+        println!("ℹ Service was not running");
+        return Ok(());
+    }
+
+    run_command(Command::new("launchctl").args(["bootout", &launchd_service_target()]))?;
 
     println!("✓ Service stopped");
     Ok(())
@@ -583,13 +644,18 @@ pub fn restart_service() -> Result<(), ServiceError> {
 /// Restart the bunnylol service (macOS launchd)
 ///
 /// `kickstart -k` kills and relaunches the job in one step, avoiding a race
-/// between `launchctl stop` and `launchctl start`.
+/// between `launchctl stop` and `launchctl start`. If `stop` unloaded the
+/// job, load it again instead.
 #[cfg(target_os = "macos")]
 pub fn restart_service() -> Result<(), ServiceError> {
     println!("Restarting bunnylol service...");
 
-    run_command(Command::new("launchctl").args(["kickstart", "-k", &launchd_service_target()]))
-        .map_err(|e| ServiceError::ServiceStartFailed(e.to_string()))?;
+    if launchd_job_loaded() {
+        run_command(Command::new("launchctl").args(["kickstart", "-k", &launchd_service_target()]))
+    } else {
+        launchd_load_job()
+    }
+    .map_err(|e| ServiceError::ServiceStartFailed(e.to_string()))?;
     println!("✓ Service restarted");
 
     Ok(())
