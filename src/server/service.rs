@@ -25,6 +25,12 @@ pub const SERVICE_NAME: &str = "bunnylol";
 /// Log file written by the launchd service (launchd has no journal)
 pub const LAUNCHD_LOG_PATH: &str = "/var/log/bunnylol.log";
 
+/// PID file written by the launchd service so newsyslog can signal it on rotation
+pub const LAUNCHD_PID_PATH: &str = "/var/run/bunnylol.pid";
+
+/// newsyslog rule that rotates the launchd service log
+pub const NEWSYSLOG_CONF_PATH: &str = "/etc/newsyslog.d/bunnylol.conf";
+
 /// Minimum seconds between launchd restarts (launchd's equivalent of a restart delay)
 #[cfg(any(target_os = "macos", test))]
 const LAUNCHD_THROTTLE_SECS: u32 = 5;
@@ -170,6 +176,8 @@ fn launchd_plist(binary_path: &str) -> String {
 	<array>
 		<string>{binary}</string>
 		<string>serve</string>
+		<string>--pid-file</string>
+		<string>{pid}</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -191,8 +199,67 @@ fn launchd_plist(binary_path: &str) -> String {
         binary = xml_escape(binary_path),
         throttle = LAUNCHD_THROTTLE_SECS,
         log = xml_escape(LAUNCHD_LOG_PATH),
+        pid = xml_escape(LAUNCHD_PID_PATH),
     )
 }
+
+/// Build the newsyslog rule for the launchd service log.
+///
+/// newsyslog only rotates by renaming, and the daemon's stdout/stderr stay
+/// open on the old file. So after rotating it sends SIGHUP (signal 1), which
+/// Rocket does not handle: the daemon dies, launchd sees a failed exit and
+/// restarts it, and launchd reopens the fresh log file.
+#[cfg(any(target_os = "macos", test))]
+fn newsyslog_conf() -> String {
+    format!(
+        "# Rotates the bunnylol launchd service log. Managed by `bunnylol service install`.\n\
+         # logfilename          [owner:group]  mode count size(KB) when flags [/pid_file] [sig_num]\n\
+         {log}  root:wheel     600  5     1024     *    Z     {pid}  1\n",
+        log = LAUNCHD_LOG_PATH,
+        pid = LAUNCHD_PID_PATH,
+    )
+}
+
+/// Create launchd-specific files: an owner-only log file (it contains search
+/// queries) and the newsyslog rotation rule.
+#[cfg(target_os = "macos")]
+fn install_platform_files() -> Result<(), ServiceError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(LAUNCHD_LOG_PATH)?;
+    // Tighten permissions on a log file left by an earlier install
+    std::fs::set_permissions(LAUNCHD_LOG_PATH, std::fs::Permissions::from_mode(0o600))?;
+    println!("✓ Log file (owner-only): {}", LAUNCHD_LOG_PATH);
+
+    std::fs::write(NEWSYSLOG_CONF_PATH, newsyslog_conf())?;
+    println!("✓ Log rotation rule: {}", NEWSYSLOG_CONF_PATH);
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn install_platform_files() -> Result<(), ServiceError> {
+    Ok(())
+}
+
+/// Remove launchd-specific files. The log file is kept, like journald logs.
+#[cfg(target_os = "macos")]
+fn uninstall_platform_files() {
+    for path in [NEWSYSLOG_CONF_PATH, LAUNCHD_PID_PATH] {
+        match std::fs::remove_file(path) {
+            Ok(()) => println!("✓ Removed {}", path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => println!("⚠ Warning: Could not remove {}: {}", path, e),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn uninstall_platform_files() {}
 
 /// launchd domain target for the system daemon, e.g. `system/bunnylol`
 #[cfg(target_os = "macos")]
@@ -328,10 +395,15 @@ pub fn install_service(config: ServiceConfig) -> Result<(), ServiceError> {
         config.log_level
     );
     #[cfg(target_os = "macos")]
-    println!("  Logs:        {}", LAUNCHD_LOG_PATH);
+    println!(
+        "  Logs:        {} (rotated at 1 MB, 5 kept)",
+        LAUNCHD_LOG_PATH
+    );
     println!("  Run as:      root");
     println!("  Autostart:   enabled");
     println!();
+
+    install_platform_files()?;
 
     let (manager, label) = setup_manager()?;
 
@@ -438,6 +510,7 @@ pub fn uninstall_service() -> Result<(), ServiceError> {
         .map_err(|e| ServiceError::ServiceManagerError(e.to_string()))?;
 
     println!("✓ Service file removed");
+    uninstall_platform_files();
     println!();
     println!("✓ Bunnylol service uninstalled successfully");
 
@@ -619,7 +692,7 @@ mod tests {
 
         assert!(plist.contains("<key>Label</key>\n\t<string>bunnylol</string>"));
         assert!(plist.contains(
-            "<array>\n\t\t<string>/usr/local/bin/bunnylol</string>\n\t\t<string>serve</string>\n\t</array>"
+            "<array>\n\t\t<string>/usr/local/bin/bunnylol</string>\n\t\t<string>serve</string>\n"
         ));
         assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(plist.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
@@ -632,6 +705,38 @@ mod tests {
         );
         // Disabled would stop launchd from starting the daemon at boot.
         assert!(!plist.contains("Disabled"));
+    }
+
+    #[test]
+    fn test_launchd_plist_writes_pid_file_for_log_rotation() {
+        let plist = launchd_plist("/usr/local/bin/bunnylol");
+        assert!(plist.contains(
+            "<string>serve</string>\n\t\t<string>--pid-file</string>\n\t\t<string>/var/run/bunnylol.pid</string>"
+        ));
+    }
+
+    #[test]
+    fn test_newsyslog_conf_rotates_log_and_signals_daemon() {
+        let conf = newsyslog_conf();
+        let rule = conf
+            .lines()
+            .find(|line| !line.starts_with('#'))
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(
+            rule,
+            [
+                "/var/log/bunnylol.log",
+                "root:wheel",
+                "600",
+                "5",
+                "1024",
+                "*",
+                "Z",
+                "/var/run/bunnylol.pid",
+                "1"
+            ]
+        );
     }
 
     #[test]

@@ -183,7 +183,8 @@ $ sudo bunnylol service uninstall
 #### macOS (`launchd`)
 
 - Service file: `/Library/LaunchDaemons/bunnylol.plist` (system daemon, starts at boot)
-- Logs: `/var/log/bunnylol.log` (`sudo bunnylol service logs -f`); kept after uninstall
+- Logs: `/var/log/bunnylol.log`, owner-only (`0600`) because it contains search queries (`sudo bunnylol service logs -f`). It's kept after uninstall.
+- Log rotation: `/etc/newsyslog.d/bunnylol.conf` rotates the log at 1 MB and keeps 5 gzipped copies. macOS's log rotator (`newsyslog`) can only rename the file, so after rotating it sends the daemon `SIGHUP` using `/var/run/bunnylol.pid`. The daemon exits and launchd restarts it on the new file, causing a brief (~1s) outage.
 - Status: `sudo launchctl print system/bunnylol` or `sudo bunnylol service status`
 - Binary location: Detected automatically from PATH (e.g. `~/.cargo/bin/bunnylol` or `/usr/local/bin/bunnylol`)
 - Service runs as: root

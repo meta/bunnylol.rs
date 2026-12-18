@@ -13,6 +13,8 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 plist_path="/Library/LaunchDaemons/bunnylol.plist"
 log_path="/var/log/bunnylol.log"
+pid_path="/var/run/bunnylol.pid"
+newsyslog_conf_path="/etc/newsyslog.d/bunnylol.conf"
 
 log() {
   echo "::group::$*"
@@ -74,6 +76,8 @@ log "Install bunnylol launchd service"
 sudo bunnylol service install
 test -f "$plist_path"
 plutil -lint "$plist_path"
+test "$(stat -f %Lp "$log_path")" = 600
+test -f "$newsyslog_conf_path"
 sudo launchctl print system/bunnylol >/dev/null
 end_log
 
@@ -111,9 +115,34 @@ sudo bunnylol service start
 wait_for_health
 end_log
 
+log "Rotate log with newsyslog"
+old_pid="$(cat "$pid_path")"
+sudo newsyslog -F -f "$newsyslog_conf_path"
+# newsyslog SIGHUPs the daemon; launchd restarts it, which writes a new pid
+new_pid="$old_pid"
+for _ in $(seq 1 30); do
+  new_pid="$(cat "$pid_path" 2>/dev/null || true)"
+  [ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ] && break
+  sleep 1
+done
+echo "pid before rotation: $old_pid, after: $new_pid"
+test -n "$new_pid"
+test "$old_pid" != "$new_pid"
+wait_for_health
+for _ in $(seq 1 10); do
+  [ -f "${log_path}.0.gz" ] && break
+  sleep 1
+done
+test -f "${log_path}.0.gz"
+test "$(stat -f %Lp "$log_path")" = 600
+curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:8000/?cmd=after%20rotation"
+sudo grep -q "after rotation" "$log_path"
+end_log
+
 log "Uninstall service"
 sudo bunnylol service uninstall
 test ! -e "$plist_path"
+test ! -e "$newsyslog_conf_path"
 if sudo launchctl print system/bunnylol >/dev/null 2>&1; then
   echo "error: service still loaded after uninstall" >&2
   exit 1

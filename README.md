@@ -316,7 +316,7 @@ $ sudo bunnylol service uninstall
 
 The service installer works on:
 - **Linux**: `systemd` (Ubuntu 16.04+, Debian 8+, CentOS 7+, etc.)
-- **macOS**: `launchd` (system daemon; logs at `/var/log/bunnylol.log`)
+- **macOS**: `launchd` (system daemon; logs at `/var/log/bunnylol.log`, rotated via `newsyslog`)
 
 **Windows:** Use Docker instead (see above) or run `bunnylol serve` directly.
 
