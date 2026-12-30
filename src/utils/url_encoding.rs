@@ -26,6 +26,11 @@ pub const FRAGMENT: &AsciiSet = &CONTROLS
     .add(b'+')
     .add(b'#');
 
+/// FRAGMENT plus `%`, for free text such as search terms: a literal percent
+/// sign must reach the site as typed, so a search for "%20" is not decoded
+/// into a space.
+pub const FREE_TEXT: &AsciiSet = &FRAGMENT.add(b'%');
+
 /// Encode a string for safe use in URLs
 ///
 /// # Arguments
@@ -42,7 +47,7 @@ pub const FRAGMENT: &AsciiSet = &CONTROLS
 /// assert_eq!(encoded, "hello%20world");
 /// ```
 pub fn encode_url(input: &str) -> String {
-    utf8_percent_encode(input, FRAGMENT).to_string()
+    utf8_percent_encode(input, FREE_TEXT).to_string()
 }
 
 /// Encode a string strictly for safe use in URLs (encodes all non-alphanumeric characters)
@@ -113,7 +118,9 @@ pub fn build_search_url_with_separator(
 /// assert_eq!(url, "https://github.com/facebook/react");
 /// ```
 pub fn build_path_url(base_url: &str, path: &str) -> String {
-    let encoded_path = encode_url(path);
+    // Leave `%` alone here: the path can be a URL that is already
+    // percent-encoded, as with the wayback command.
+    let encoded_path = utf8_percent_encode(path, FRAGMENT).to_string();
     format!("{}/{}", base_url.trim_end_matches('/'), encoded_path)
 }
 
@@ -134,6 +141,27 @@ mod tests {
     #[test]
     fn test_encode_url_with_special_chars() {
         assert_eq!(encode_url("hello<world>"), "hello%3Cworld%3E");
+    }
+
+    #[test]
+    fn test_encode_url_with_percent() {
+        assert_eq!(encode_url("100% sure"), "100%25%20sure");
+        assert_eq!(encode_url("%20"), "%2520");
+    }
+
+    #[test]
+    fn test_build_search_url_with_percent() {
+        let url = build_search_url("https://google.com/search", "q", "what does %20 mean");
+        assert_eq!(
+            url,
+            "https://google.com/search?q=what%20does%20%2520%20mean"
+        );
+    }
+
+    #[test]
+    fn test_build_path_url_keeps_percent_encoded_url() {
+        let url = build_path_url("https://web.archive.org/web/*", "example.com/a%20b");
+        assert_eq!(url, "https://web.archive.org/web/*/example.com/a%20b");
     }
 
     #[test]

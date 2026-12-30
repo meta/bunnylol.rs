@@ -72,4 +72,12 @@ mod tests {
             "https://google.com/search?q=Peak%20Sports%20%26%20Spine%20Physical%20Therapy"
         );
     }
+
+    #[test]
+    fn test_google_search_command_with_percent() {
+        assert_eq!(
+            GoogleSearchCommand::process_args("g what does %20 mean"),
+            "https://google.com/search?q=what%20does%20%2520%20mean"
+        );
+    }
 }
